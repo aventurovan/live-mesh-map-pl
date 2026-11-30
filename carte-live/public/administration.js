@@ -911,7 +911,7 @@ async function rendreComptes() {
   let liste;
   try { liste = await api('/api/comptes'); } catch (e) { z.innerHTML = `<div class="vide">${esc(e.message)}</div>`; return; }
   // Groupes radioamateur (généralisation de la section « ADRASEC » française) : case par compte, groupe(s) et responsable
-  const ad = await api('/api/adrasec/roles').catch(() => null);
+  const ad = etat.config.reseaux === 'meshcore' ? null : await api('/api/adrasec/roles').catch(() => null); // PL: tylko MeshCore — bez grup krótkofalowców
   const caseGroupe = (c) => {
     const r = (ad.roles || {})[c.id], gr = ad.groupes || [];
     return `<td class="col-adrasec"><div class="adrasec-compte"><label class="case" title="Membre d’un groupe radioamateur : ouvre son espace (main courante, radiogoniométrie, équipes)"><input type="checkbox" data-adrasec ${r ? 'checked' : ''}> ${r && gr.length <= 1 ? esc((gr[0] || {}).nom || 'Groupe') : 'Groupe'}</label>${r && (r.groupes || []).length > 1 ? `<small class="note" title="Ce compte est membre de plusieurs groupes : ses fiches et le rôle de responsable se règlent dans la page du groupe, onglet Gestion">${esc(r.groupes.map((k) => (gr.find((g) => g.code === k) || {}).nom || 'Groupe ' + k).join(' + '))}</small>` : r && gr.length > 1 ? `<select data-adrasec-groupe class="mini">${gr.map((g) => `<option value="${esc(g.code)}" ${g.code === r.groupe ? 'selected' : ''}>${esc(g.nom)}</option>`).join('')}</select>` : ''}${r && (r.groupes || []).length <= 1 ? `<label class="case" title="Responsable de son groupe : accepte les demandes, intègre les membres et gère le groupe, sans être administrateur de la carte"><input type="checkbox" data-adrasec-pres ${r.president ? 'checked' : ''}> Responsable</label>` : ''}</div></td>`;

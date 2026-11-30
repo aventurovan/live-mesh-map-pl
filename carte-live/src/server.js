@@ -166,6 +166,12 @@ setInterval(() => {
 
 // ---- Application web ------------------------------------------------------
 const app = express();
+// PL: mapa „tylko MeshCore” (CARTE_RESEAUX=meshcore): przestrzenie ratunkowe i grupy krótkofalowców działają
+// przez węzły i kanały Meshtastic — wyłączone (strony i API niedostępne, kafelki w Operacjach schowane)
+if (config.carte.reseaux === 'meshcore') {
+  const tylkoMtSciezki = /^\/(api\/)?(secours|adrasec)(-admin|\.html)?(\/|$)|^\/(api\/)?terrain\//;
+  app.use((req, res, next) => (tylkoMtSciezki.test(req.path) ? res.status(404).json({ erreur: 'Funkcja niedostępna na tej mapie (tylko MeshCore)' }) : next()));
+}
 // En-têtes X-Forwarded-* acceptés seulement s'ils viennent d'une adresse locale (proxy inversé de DSM, Tailscale) :
 // un client Internet ne peut pas falsifier son adresse pour contourner la limite de tentatives
 app.set('trust proxy', config.proxyConfiance);
