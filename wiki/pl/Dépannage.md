@@ -6,6 +6,7 @@
 ### Mapa nie pokazuje nowych pakietów
 - Sprawdź stan w pasku (**Na żywo** / **Broker rozłączony**).
 - Na serwerze: `systemctl status mosquitto meshcore-capture`.
+- **`ECONNREFUSED 192.168.1.21:1883`** = Mosquitto nie działa (najczęściej nie wstał po restarcie serwera). Uruchom: `sudo systemctl reset-failed mosquitto && sudo systemctl start mosquitto`; mapa połączy się sama. Szczegóły i zabezpieczenie startu: [[Instalacja|Installation]], sekcja „Broker MQTT”.
 - Test brokera (hasło wpisywane bez echa):
   ```
   read -rsp "Haslo konta mapa: " P; echo

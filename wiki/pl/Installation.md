@@ -4,6 +4,31 @@
 - Serwer: Proxmox › Ubuntu `meshcore-bot`, katalog **`/opt/live-mesh-map-pl`** (klon repozytorium [aventurovan/live-mesh-map-pl](https://github.com/aventurovan/live-mesh-map-pl)).
 - Kontener **`live-mesh-map-pl`**, port **8080** (mapa), wolumen danych `live-mesh-map-pl_donnees` (baza, konta, teren).
 - Dostęp z internetu: tunel Cloudflare **live.meshcoresouth.pl → 192.168.1.21:8080**.
+- Broker MQTT: **Mosquitto jako usługa systemowa** na tym samym serwerze (`mosquitto.service`, nie Docker), adres dla mapy `mqtt://192.168.1.21:1883`, konto `mapa`. Konfiguracja: `/etc/mosquitto/conf.d/meshcore.conf`. Publikują do niego obserwatorzy (m.in. BBInfo, Ro69ot). Stary kontener Dockera `mosquitto` jest nieużywany (zatrzymany).
+- Drugi companion na serwerze wysyła pakiety do **brokera kolegi** – to osobny kierunek, mapa z niego nie czyta.
+
+## Broker MQTT (Mosquitto)
+Stan i ponowne uruchomienie:
+```
+systemctl status mosquitto --no-pager
+sudo journalctl -u mosquitto -b -n 30 --no-pager
+sudo systemctl reset-failed mosquitto && sudo systemctl start mosquitto
+sudo ss -ltnp | grep 1883
+```
+Gdy Mosquitto się nie uruchamia, a dziennik nie podaje przyczyny: `sudo mosquitto -c /etc/mosquitto/mosquitto.conf -v` wypisze błąd na ekran (Ctrl+C kończy).
+
+**Start po restarcie serwera.** 29.11.2026 po restarcie serwera Mosquitto nie wstał: 5 prób w 4 s (sieć jeszcze niegotowa), potem systemd się poddał, a mapa przez półtora dnia pokazywała „Broker rozłączony” (`ECONNREFUSED 192.168.1.21:1883`). Dlatego jest drop-in `/etc/systemd/system/mosquitto.service.d/restart.conf` (obok wcześniejszego `siec.conf`):
+```
+[Unit]
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Restart=on-failure
+RestartSec=10
+```
+Sprawdzenie: `systemctl show mosquitto -p Restart -p RestartUSec -p StartLimitIntervalUSec` → `on-failure`, `10s`, `0`. Po zmianie pliku: `sudo systemctl daemon-reload`.
 
 ## Aktualizacja
 **Automatyczna**: timer `mapa-aktualizuj.timer` co 3 minuty sprawdza GitHub; gdy jest nowy commit, robi `git pull` i przebudowuje kontener. Opis i pliki do odtworzenia: `docs/auto-aktualizacja.md` oraz katalog `deploy/`. Historia:
