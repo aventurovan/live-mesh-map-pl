@@ -5529,47 +5529,36 @@ function brancherRecherche() {
   const afficher = () => {
     liste.innerHTML = resultats.length
       ? resultats.map((r, i) => `<li data-i="${i}" class="${i === index ? 'actif' : ''}"><span class="type-lieu">${esc(r.type)}</span><b>${esc(r.nom)}</b>${r.detail ? `<small>${esc(r.detail)}</small>` : ''}</li>`).join('')
-      : '<li class="vide">Aucun résultat</li>';
+      : '<li class="vide">Brak węzła o tej nazwie lub kluczu</li>';
     liste.hidden = false;
   };
   const choisir = (i) => { const r = resultats[i]; if (!r) return; fermer(); if (r.go) { champ.value = ''; try { r.go(); } catch (e) { annonce('⚠ ' + e.message, 'erreur'); } return; } champ.value = r.nom; placerLieu(r); };
+  // PL: szukamy tylko w naszej sieci MeshCore – nazwy repeaterów, companionów, room serwerów i ich klucze (bez geokodowania)
   async function chercher(q) {
-    const n = ++demande;
-    const t = q.toLowerCase();
-    // Résultats locaux immédiats : nœuds et points hauts
-    const locaux = [];
-    for (const nd of etat.noeuds.values()) {
-      if (nd.lat == null) continue;
-      if ([nd.nomLong, nd.nomCourt, nd.id].some((x) => x && x.toLowerCase().includes(t))) locaux.push({ type: 'Nœud', nom: nd.nomLong || nd.nomCourt || nd.id, detail: nd.roleFr, lat: nd.lat, lon: nd.lon, alt: nd.alt, num: nd.num, zoom: 13 });
-    }
-    // Nœuds MeshCore (répéteurs, room servers, companions, capteurs) : par nom ou début de clé ; la fiche s'ouvre directement
-    if (typeof mc !== 'undefined' && mc.noeuds && etat.vueReseau !== 'meshtastic') {
-      const ROLES_MC = { repeteur: 'Répéteur', salon: 'Room server', companion: 'Companion', capteur: 'Capteur' };
+    ++demande;
+    const t = q.toLowerCase().trim();
+    const hex = /^[0-9a-f]+$/.test(t);
+    const ROLES_MC = { repeteur: 'Repeater', salon: 'Room server', companion: 'Companion', capteur: 'Czujnik' };
+    const KOL = { repeteur: 0, salon: 1, companion: 2, capteur: 3 };
+    const wyn = [];
+    if (typeof mc !== 'undefined' && mc.noeuds) {
       for (const nd of mc.noeuds.values()) {
-        if (locaux.length >= 12) break;
-        if (!((nd.nom && nd.nom.toLowerCase().includes(t)) || (t.length >= 4 && String(nd.cle || '').toLowerCase().startsWith(t)))) continue;
-        locaux.push({ type: 'MeshCore', nom: nd.nom || String(nd.cle).slice(0, 8), detail: ROLES_MC[nd.role] || '', go: () => { if (nd.lat != null) carte.flyTo([nd.lat, nd.lon], Math.max(carte.getZoom(), 13), { duration: 0.6 }); if (typeof mcOuvrirFiche === 'function') mcOuvrirFiche(nd.cle); } });
+        const nazwa = String(nd.nom || '');
+        const klucz = String(nd.cle || '').toLowerCase();
+        const poNazwie = nazwa.toLowerCase().includes(t);
+        const poKluczu = hex && t.length >= 2 && klucz.startsWith(t);
+        if (!poNazwie && !poKluczu) continue;
+        wyn.push({ nd, poczatek: nazwa.toLowerCase().startsWith(t) || poKluczu ? 0 : 1, kol: KOL[nd.role] ?? 4 });
       }
     }
-    for (const sm of etat.sommets) if (sm.nom && sm.nom.toLowerCase().includes(t)) locaux.push({ type: 'Sommet', nom: sm.nom, detail: `${sm.alt} m${sm.commune ? ' · ' + sm.commune : ''}`, lat: sm.lat, lon: sm.lon, alt: sm.alt, zoom: 14 });
-    // Réglages et fonctions de la carte (même catalogue que ⚙️🔎)
-    const fonctions = [];
-    try { for (const e of indexReglages()) { if (sansAccent(`${e.t} ${e.m}`).includes(sansAccent(q))) fonctions.push({ type: 'Fonction', nom: e.t, detail: e.ch, go: e.go }); if (fonctions.length >= 3) break; } } catch { /* catalogue indisponible */ }
-    locaux.unshift(...fonctions);
-    resultats = locaux.slice(0, 6); index = -1; afficher();
-    // Recherche par position et non par nom : « 43 » ou « Haute-Loire » donne la liste des nœuds du département
-    try {
-      const d = await entreeDepartement(q);
-      if (n !== demande) return;
-      if (d) { locaux.unshift(d); resultats = locaux.slice(0, 6); afficher(); }
-    } catch { /* index des départements indisponible */ }
-    try {
-      const c = carte.getCenter();
-      const r = await api(`/api/recherche?q=${encodeURIComponent(q)}&lat=${c.lat.toFixed(4)}&lon=${c.lng.toFixed(4)}`);
-      if (n !== demande) return;
-      resultats = [...locaux.slice(0, 4), ...r].slice(0, 10);
-      afficher();
-    } catch { /* recherche externe indisponible */ }
+    wyn.sort((x, y) => x.poczatek - y.poczatek || x.kol - y.kol || String(x.nd.nom || '').localeCompare(String(y.nd.nom || ''), 'pl'));
+    resultats = wyn.slice(0, 15).map(({ nd }) => ({
+      type: ROLES_MC[nd.role] || 'Węzeł',
+      nom: nd.nom || String(nd.cle).slice(0, 8),
+      detail: `${String(nd.cle || '').slice(0, 8).toUpperCase()}${nd.lat == null ? ' · bez pozycji' : ''}`,
+      go: () => { if (nd.lat != null) carte.flyTo([nd.lat, nd.lon], Math.max(carte.getZoom(), 13), { duration: 0.6 }); if (typeof mcOuvrirFiche === 'function') mcOuvrirFiche(nd.cle); },
+    }));
+    index = -1; afficher();
   }
   champ.oninput = () => {
     clearTimeout(minuterie);
@@ -5583,7 +5572,7 @@ function brancherRecherche() {
     // Coordonnées saisies directement : « 45.0473, 3.8852 », « N49°45'12" E19°0'5" », « 49 45.2N 19 0.1E »
     const g = parsujWspolrzedne(q);
     if (g) { resultats = [{ type: 'GPS', nom: `${g.lat.toFixed(5)}, ${g.lon.toFixed(5)}`, lat: g.lat, lon: g.lon, zoom: 14, go: () => sprawdzPunktGps(g.lat, g.lon) }]; index = 0; afficher(); return; }
-    minuterie = setTimeout(() => chercher(q), 300);
+    minuterie = setTimeout(() => chercher(q), 120);
   };
   champ.onkeydown = (e) => {
     if (liste.hidden) return;
@@ -8756,7 +8745,7 @@ function appliquerFonctionsMasquees() {
   if (typeof rendreAccueil === 'function') { try { rendreAccueil(); } catch { /* panneau absent */ } }
 }
 // Téléphone : texte de recherche plus court, pour qu'il ne soit pas coupé
-{ const rl = document.getElementById('recherche-lieu'); if (rl && matchMedia('(max-width: 480px)').matches) rl.placeholder = 'Lieu, nœud, sommet, coordonnées…'; }
+{ const rl = document.getElementById('recherche-lieu'); if (rl && matchMedia('(max-width: 480px)').matches) rl.placeholder = 'Nazwa lub klucz węzła…'; }
 function majChipAlertes() {
   const c = $('#chip-alertes');
   if (!c || !ao.info) return;
