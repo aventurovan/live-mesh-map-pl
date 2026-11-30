@@ -78,7 +78,7 @@ const { creerAnalyse } = require('./analyse');
 const { creerRelief, contourDepartement, nomDepartement, DROGI_DOJAZDOWE } = require('./relief');
 const { creerReliefGrossier } = require('./relief-grossier');
 const { creerCacheRelief } = require('./relief-cache');
-const { estCodeMonde, codeMonde, nomMonde, lieuxMonde, voisinsMonde } = require('./monde');
+const { estCodeMonde, codeMonde, nomMonde, lieuxMonde, lieuxZone, voisinsMonde } = require('./monde');
 const { creerComptes } = require('./comptes');
 const { creerAdministration } = require('./administration');
 const { creerAgents } = require('./agents');
@@ -253,7 +253,7 @@ function pageVersionnee(fichier) {
   }
   return pagesVersionnees.get(fichier);
 }
-const NOMS_PAGES = { 'index.html': 'carte', 'publique.html': 'page publique', 'rejoindre.html': 'rejoindre', 'adrasec.html': 'ADRASEC', 'terrain.html': 'lien terrain' };
+const NOMS_PAGES = { 'index.html': 'carte', 'publique.html': 'page publique', 'rejoindre.html': 'rejoindre', 'adrasec.html': 'groupes radioamateur', 'secours.html': 'secours', 'terrain.html': 'lien terrain' };
 const envoyerPage = (fichier) => (req, res) => {
   try { frequentation.noter(req, /CarteLiveAndroid/.test(req.get('user-agent') || '') ? 'appli Android' : NOMS_PAGES[fichier] || fichier.replace(/\.html$/, '')); } catch { /* comptage sans importance */ }
   res.set('Cache-Control', 'no-cache').type('html').send(pageVersionnee(fichier));
@@ -834,6 +834,19 @@ app.post('/api/relief/cache', async (req, res) => {
   res.json({ ok: true, purge, ...etatCacheRelief() });
 });
 app.get('/api/relief/etat', (req, res) => res.json({ ...R(req).etat(), emprise: R(req).emprise() }));
+// Altitude d'un point isolé (menu contextuel de la carte) : lecture directe du MNT déjà en mémoire, sans
+// lancer de calcul de couverture. Le relief grossier (en attendant le MNT précis) est accepté : une altitude
+// approchée tout de suite vaut mieux qu'une attente de plusieurs minutes pour ce simple affichage. Fonctionne
+// partout : R() choisit le MNT IGN (France) ou le carré Copernicus GLO-30 du point (reste du monde).
+app.get('/api/relief/altitude', async (req, res) => {
+  const lat = Number(req.query.lat), lon = Number(req.query.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return res.status(400).json({ erreur: 'Point invalide' });
+  const RR = R(req, { lat, lon });
+  await reliefPret(RR, 4000, true);
+  if (!RR.pret() && !(RR.utilisable && RR.utilisable())) return res.json({ alt: null });
+  const a = RR.altitude(lat, lon);
+  res.json({ alt: Number.isFinite(a) ? Math.round(a) : null });
+});
 app.get('/api/relief/sommets', (req, res) => {
   // PL: duża strefa (~40 tys. punktów) – poza strefą tylko punkty z klasyfikacji, puste pola pomijane, współrzędne do 5 miejsc
   const r5 = (x) => Math.round(x * 1e5) / 1e5;
@@ -1134,7 +1147,8 @@ app.get('/api/relief/budget', async (req, res) => {
   const filtre = (DROGI_DOJAZDOWE ? ['voiture', '4x4', 'pied'] : []).includes(req.query.acces) ? req.query.acces : null;
   const couts = {};
   for (const k of ['secteur', 'solaire', 'mat']) if (req.query[k] !== undefined && Number.isFinite(Number(req.query[k]))) couts[k] = Math.min(Math.max(Number(req.query[k]), 0), 10000);
-  const r = RR.planBudget({ n: Math.min(Math.max(Number(req.query.n) || 3, 1), 8), acces: filtre, avecReseau: req.query.reseau !== '0', realiste: req.query.realiste !== '0', communes, couts });
+  const altMax = req.query.altmax !== undefined && Number.isFinite(Number(req.query.altmax)) ? Number(req.query.altmax) : null;
+  const r = RR.planBudget({ n: Math.min(Math.max(Number(req.query.n) || 3, 1), 8), acces: filtre, avecReseau: req.query.reseau !== '0', realiste: req.query.realiste !== '0', communes, couts, altMax });
   if (!r) return res.status(503).json({ erreur: 'Le classement des sites est en cours de calcul, réessayez dans une minute' });
   res.json(r);
 });
@@ -1160,7 +1174,8 @@ app.post('/api/relief/simulation', async (req, res) => {
 app.get('/api/relief/plan', (req, res) => {
   const filtre = (DROGI_DOJAZDOWE ? ['voiture', '4x4', 'pied'] : []).includes(req.query.acces) ? req.query.acces : null;
   const RR = R(req);
-  const o = { objectifPct: Number(req.query.objectif) || 95, max: Number(req.query.max) || 15, acces: filtre, avecReseau: req.query.reseau !== '0', realiste: req.query.realiste === '1' };
+  const altMax = req.query.altmax !== undefined && Number.isFinite(Number(req.query.altmax)) ? Number(req.query.altmax) : null;
+  const o = { objectifPct: Number(req.query.objectif) || 95, max: Number(req.query.max) || 15, acces: filtre, avecReseau: req.query.reseau !== '0', realiste: req.query.realiste === '1', altMax };
   // Même demande dans les 10 minutes (carte publique très consultée) : résultat déjà calculé
   const cle = JSON.stringify(['plan', RR.code, o, Math.floor(Date.now() / 600000), (RR.classement() || {}).date]);
   let rep = cacheCouverture.get(cle);
@@ -1184,7 +1199,8 @@ app.post('/api/relief/plan-zone', async (req, res) => {
   const RR = R(req);
   planZoneEnCours++;
   try {
-    const r = await RR.planZone({ polygone: b.polygone, polygones: b.polygones, objectifPct: Number(b.objectif) || 95, max: Number(b.max) || 10, acces: filtre, avecReseau: b.reseau !== false, realiste: !!b.realiste, hs: b.hs });
+    const altMax = b.altmax !== undefined && Number.isFinite(Number(b.altmax)) ? Number(b.altmax) : null;
+    const r = await RR.planZone({ polygone: b.polygone, polygones: b.polygones, objectifPct: Number(b.objectif) || 95, max: Number(b.max) || 10, acces: filtre, avecReseau: b.reseau !== false, realiste: !!b.realiste, hs: b.hs, altMax });
     const id = crypto.randomBytes(6).toString('hex');
     cacheCouverture.set(id, { image: r.image });
     if (cacheCouverture.size > 60) cacheCouverture.delete(cacheCouverture.keys().next().value);
@@ -1199,6 +1215,8 @@ app.get('/api/relief/couverture/:id.png', (req, res) => {
   res.end(r.image);
 });
 
+// En-tête attendu par les services publics gratuits sans clé (Photon de Komoot, IGN) : un User-Agent identifiable
+const UA_GEOCODAGE = { 'User-Agent': 'live-mesh-map-world/1.0 (+https://github.com/sauveteur71/live-mesh-map-world)' };
 // ---- Recherche de lieux (OpenStreetMap via Photon + adresses IGN), avec cache ---------------
 const cacheRecherche = new Map();
 const sansAccents = (t) => String(t).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[-']/g, ' ');
@@ -1217,10 +1235,9 @@ app.get('/api/recherche', async (req, res) => {
   const mots = sansAccents(q).split(/\s+/).filter((m) => m.length > 2 && !['les', 'des', 'puy', 'sur', 'statue'].includes(m));
   const locaux = reperes.filter((r) => [r.nom, ...(r.alias || [])].some((n) => { const t = sansAccents(n); return t.includes(sansAccents(q)) || (mots.length && mots.every((m) => t.includes(m))); }))
     .map((r) => ({ type: 'Repère', nom: r.nom, detail: r.detail, lat: r.lat, lon: r.lon, alt: r.alt, zoom: 16 }));
-  const ua = { 'User-Agent': 'live-mesh-map-world/1.0 (+https://github.com/sauveteur71/live-mesh-map-world)' };
   const [osm, ign] = await Promise.all([
-    fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lat=${lat}&lon=${lon}&limit=8&lang=fr`, { headers: ua, signal: AbortSignal.timeout(6000) }).then((r) => r.json()).catch(() => null),
-    fetch(`https://data.geopf.fr/geocodage/search?q=${encodeURIComponent(q)}&lat=${lat}&lon=${lon}&limit=5&index=address`, { headers: ua, signal: AbortSignal.timeout(6000) }).then((r) => r.json()).catch(() => null),
+    fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lat=${lat}&lon=${lon}&limit=8&lang=fr`, { headers: UA_GEOCODAGE, signal: AbortSignal.timeout(6000) }).then((r) => r.json()).catch(() => null),
+    fetch(`https://data.geopf.fr/geocodage/search?q=${encodeURIComponent(q)}&lat=${lat}&lon=${lon}&limit=5&index=address`, { headers: UA_GEOCODAGE, signal: AbortSignal.timeout(6000) }).then((r) => r.json()).catch(() => null),
   ]);
   const TYPES = { place: 'Lieu-dit', highway: 'Rue', building: 'Bâtiment', amenity: 'Service', tourism: 'Tourisme', historic: 'Monument', natural: 'Nature', leisure: 'Loisir', shop: 'Commerce', man_made: 'Ouvrage', boundary: 'Commune', railway: 'Gare', waterway: 'Cours d’eau', landuse: 'Zone' };
   const sortie = [];
@@ -1244,6 +1261,30 @@ app.get('/api/recherche', async (req, res) => {
   cacheRecherche.set(cle, { t: Date.now(), r });
   if (cacheRecherche.size > 500) cacheRecherche.delete(cacheRecherche.keys().next().value);
   res.json(r);
+});
+
+// Lieu d'un point (menu contextuel de la carte) : géocodage inversé mondial via Photon (Komoot, OpenStreetMap),
+// déjà utilisé ci-dessus pour la recherche de lieux — pas de service franco-français comme l'API Géo de l'État.
+// Mise en cache en mémoire (arrondi à 3 décimales, ≈ 100 m) : un lieu ne change pas, inutile de refaire l'appel
+// à chaque clic.
+const cacheLieu = new Map();
+app.get('/api/lieu', async (req, res) => {
+  const lat = Number(req.query.lat), lon = Number(req.query.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return res.status(400).json({ erreur: 'Point invalide' });
+  const cle = lat.toFixed(3) + ',' + lon.toFixed(3);
+  const c = cacheLieu.get(cle);
+  if (c) return res.json(c);
+  try {
+    const r = await fetch(`https://photon.komoot.io/reverse?lon=${lon.toFixed(5)}&lat=${lat.toFixed(5)}`, { headers: UA_GEOCODAGE, signal: AbortSignal.timeout(8000) });
+    const j = r.ok ? await r.json() : null;
+    const p = (j && j.features && j.features[0] && j.features[0].properties) || null;
+    const nom = (p && (p.city || p.name || p.county || p.state)) || null;
+    const detail = p ? [p.state && p.state !== nom ? p.state : null, p.country].filter(Boolean).join(' · ') : null;
+    const sortie = { nom, detail: (nom && detail) || null };
+    cacheLieu.set(cle, sortie);
+    if (cacheLieu.size > 2000) cacheLieu.delete(cacheLieu.keys().next().value);
+    res.json(sortie);
+  } catch (e) { res.status(503).json({ erreur: 'Service de lieu injoignable : ' + e.message }); }
 });
 
 app.get('/api/rejeu', (req, res) => {
@@ -2826,7 +2867,12 @@ function preparerReglages(b, existants = {}) {
   const txt = (v, max = 200) => (typeof v === 'string' ? v.trim().slice(0, max) : undefined);
   if (txt(b.titre)) r.titre = txt(b.titre, 80);
   if (b.departement) {
-    const d = estCodeMonde(b.departement) ? { code: String(b.departement).toUpperCase(), nom: nomMonde(String(b.departement).toUpperCase()) } : listeDepartements.find((x) => x.code === String(b.departement));
+    const code = String(b.departement).toUpperCase();
+    let d;
+    // Nom choisi dans le dialogue pays/État (ex. « Texas, États-Unis »), envoyé par la carte : gardé tel quel,
+    // sinon la zone ne s'affiche plus que par ses coordonnées (ex. « 30°N–31°N · 98°W–97°W »).
+    if (estCodeMonde(code)) d = { code, nom: txt(b.departementNom, 120) || nomMonde(code) };
+    else d = listeDepartements.find((x) => x.code === code);
     if (!d) throw new Error('Département inconnu');
     const geom = contourDepartement(d.code);
     if (!geom) throw new Error('Contour du département introuvable');
@@ -2837,6 +2883,7 @@ function preparerReglages(b, existants = {}) {
     r.centre = [+((z[0] + z[2]) / 2).toFixed(4), +((z[1] + z[3]) / 2).toFixed(4)];
     r.zoom = 9;
     if (!txt(b.titre) && !existants.titre) r.titre = estCodeMonde(d.code) ? 'Live mesh map' : `Réseau Meshtastic · ${d.nom}`;
+    delete r.avertissementZone;
   }
   if (b.mqtt) {
     const m = { ...(existants.mqtt || {}) };
@@ -2993,7 +3040,7 @@ app.post('/api/installation', (req, res) => {
   try { fs.unlinkSync(path.join(path.dirname(config.fichierBase), 'code-installation.txt')); } catch { /* aucun */ }
   codeInstallationAuto = null;
   const redemarrage = !!(r && Object.keys(b.reglages || {}).length);
-  res.json({ ok: true, redemarrage });
+  res.json({ ok: true, redemarrage, avertissement: (r || {}).avertissementZone });
   if (redemarrage) enregistrerReglagesEtRedemarrer(r, c.identifiant);
 });
 
@@ -3025,7 +3072,7 @@ app.post('/api/reglages', (req, res) => {
   }
   let r;
   try { r = preparerReglages(req.body || {}, config.reglages); } catch (e) { return res.status(400).json({ erreur: e.message }); }
-  res.json({ ok: true, redemarrage: true });
+  res.json({ ok: true, redemarrage: true, avertissement: r.avertissementZone });
   enregistrerReglagesEtRedemarrer(r, u.identifiant);
 });
 
@@ -3705,6 +3752,7 @@ function brancherCompanionFlux(flux, nom, source, role, compte = null) {
 wss.on('connection', (ws, req) => {
   ws.admin = estMembre(req);
   ws.gestion = estGestion(req); // alertes des secteurs et journal de crise : gestionnaires et administrateurs seulement
+  ws.winlink = compteAutoriseWinlink(utilisateur(req)); // statut de la station Winlink : membres du groupe propriétaire
   ws.vivant = true;
   ws.on('pong', () => (ws.vivant = true));
   ws.send(JSON.stringify({ genre: 'bienvenue', admin: ws.admin, mqtt: !!(clientMqtt && clientMqtt.connected) }));
@@ -3768,6 +3816,14 @@ function diffuserMembres(message) {
   const t = JSON.stringify(message);
   const gestion = message.genre === 'secteur-alerte' || message.genre === 'urgence-evt';
   for (const ws of wss.clients) if (ws.readyState === 1 && ws.admin && (!gestion || ws.gestion)) ws.send(t);
+}
+// Statut Winlink (session de Pat en cours, nouveau courrier) : réservé aux comptes qui ont accès à cette station
+// (groupe radioamateur propriétaire de PAT_GROUPE_RADIO, ou administrateurs de la carte) — jamais au public, ni aux
+// membres d'un autre groupe radioamateur de la carte. Le contenu des messages (sujet, corps) n'y circule jamais :
+// seul un indicateur d'état sert la carte, le navigateur relit la boîte par la route REST déjà contrôlée par les droits.
+function diffuserWinlink(message) {
+  const t = JSON.stringify(message);
+  for (const ws of wss.clients) if (ws.readyState === 1 && ws.winlink) ws.send(t);
 }
 // Secteurs d'alerte et mode urgence : positions reçues (un paquet vu par plusieurs passerelles compte une fois)
 // et messages de détresse pendant une crise
@@ -3959,15 +4015,37 @@ function traiterMessageMqtt(topic, message) {
     traiterEnveloppeMt(topic, message);
   } finally { noterTache(nom, performance.now() - t0); }
 }
+// Paquet décodé (MQTT, module de la carte, modules en écoute) : à qui revient-il ? Un seul endroit le décide.
+// Un espace Secours prend ce qui vient de ses nœuds (messages, points de passage) et ce qui passe sur son canal
+// réservé : la carte ne le montre alors ni dans ses messages, ni dans ses signalements, ni à la passerelle, ni aux
+// équipes de la carte, ni à un groupe radioamateur (evt.reserve : le texte n'est pas gardé par reseau.integrer). La
+// détection d'un message de détresse (mode urgence) reste active pour tous les nœuds.
+function versSections(evt) {
+  let pris = false;
+  try { pris = !!secours.recu(evt); } catch { /* pas encore prêt */ }
+  if (pris) {
+    evt.reserve = true; evt.contenu = null; if (evt.port !== 'texte') evt.resume = 'Réservé à un espace Secours';
+    // Un nœud peut aussi être celui d'un membre d'un groupe radioamateur : son message direct lui parvient, pas ce
+    // qui passe sur le canal réservé à un espace
+    if (evt.port === 'texte' && evt.texte && !secours.surCanalReserve(evt)) { try { adrasec.texteRecu(evt); } catch { /* pas encore prêt */ } }
+  } else {
+    if (evt.port === 'waypoint' && evt.pointRepere) { try { signalements.recu(evt); } catch { /* pas encore prêt */ } }
+    versPasserelleRadio(evt);
+    if (evt.port === 'texte' && evt.texte) {
+      if (/^Pager ACK/i.test(evt.texte)) { try { signalements.texteRecu(evt); } catch { /* pas encore prêt */ } }
+      try { equipes.texteRecu(evt); } catch { /* pas encore prêt */ }
+      try { adrasec.texteRecu(evt); } catch { /* pas encore prêt */ }
+    }
+  }
+  crisePaquet(evt);
+}
 // Enveloppe Meshtastic (MQTT, ou paquet du réseau local remis sous forme d'enveloppe) : décodage puis carte
 function traiterEnveloppeMt(topic, message) {
   try {
     const evt = decoderMessage(topic, message, canaux);
     if (!evt) return;
     if (evt.genre === 'erreur') { compteur.erreurs++; return; }
-    if (evt.port === 'waypoint' && evt.pointRepere) { try { signalements.recu(evt); } catch { /* pas encore prêt */ } }
-    versPasserelleRadio(evt);
-    if (evt.port === 'texte' && evt.texte && /^Pager ACK/i.test(evt.texte)) { try { signalements.texteRecu(evt); } catch { /* pas encore prêt */ } } if (evt.port === 'texte' && evt.texte) { try { equipes.texteRecu(evt); } catch { /* pas encore prêt */ } } crisePaquet(evt);
+    versSections(evt);
     if (evt.port === 'position' && evt.position && evt.position.lat != null) { try { const d = administration.reponsePosition(evt.de); if (d != null) diffuserMembres({ genre: 'position-reponse', num: evt.de >>> 0, lat: evt.position.lat, lon: evt.position.lon, delai: d }); } catch { /* pas encore prêt */ } }
     const sortie = reseau.integrer(evt);
     try { autresPresets.noterPaquet(evt); } catch { /* pas encore prêt */ }
@@ -4294,9 +4372,7 @@ app.post('/api/mc/maintenance/conformite', (req, res) => {
 });
 const sourceRadio = creerSourceRadio(stockage, config, canaux, {
   integrerEvenement: (evt) => {
-    if (evt.port === 'waypoint' && evt.pointRepere) { try { signalements.recu(evt); } catch { /* pas encore prêt */ } }
-    versPasserelleRadio(evt);
-    if (evt.port === 'texte' && evt.texte && /^Pager ACK/i.test(evt.texte)) { try { signalements.texteRecu(evt); } catch { /* pas encore prêt */ } } if (evt.port === 'texte' && evt.texte) { try { equipes.texteRecu(evt); } catch { /* pas encore prêt */ } } crisePaquet(evt);
+    versSections(evt);
     if (evt.port === 'position' && evt.position && evt.position.lat != null) { try { const d = administration.reponsePosition(evt.de); if (d != null) diffuserMembres({ genre: 'position-reponse', num: evt.de >>> 0, lat: evt.position.lat, lon: evt.position.lon, delai: d }); } catch { /* pas encore prêt */ } }
     const sortie = reseau.integrer(evt);
     try { autresPresets.noterPaquet(evt); } catch { /* pas encore prêt */ }
@@ -4314,9 +4390,7 @@ const ecoutes = creerEcoutes({
   config, journal,
   fabriquerRadio: (m) => creerSourceRadio(stockage, config, canaux, {
     integrerEvenement: (evt) => {
-      if (evt.port === 'waypoint' && evt.pointRepere) { try { signalements.recu(evt); } catch { /* pas encore prêt */ } }
-    versPasserelleRadio(evt);
-    if (evt.port === 'texte' && evt.texte && /^Pager ACK/i.test(evt.texte)) { try { signalements.texteRecu(evt); } catch { /* pas encore prêt */ } } if (evt.port === 'texte' && evt.texte) { try { equipes.texteRecu(evt); } catch { /* pas encore prêt */ } } crisePaquet(evt);
+    versSections(evt);
     if (evt.port === 'position' && evt.position && evt.position.lat != null) { try { const d = administration.reponsePosition(evt.de); if (d != null) diffuserMembres({ genre: 'position-reponse', num: evt.de >>> 0, lat: evt.position.lat, lon: evt.position.lon, delai: d }); } catch { /* pas encore prêt */ } }
     const sortie = reseau.integrer(evt);
     try { autresPresets.noterPaquet(evt); } catch { /* pas encore prêt */ }
@@ -4348,6 +4422,13 @@ const jeuxCanaux = require('./jeux-canaux').creerJeuxCanaux({ config, chiffreur:
 const { planifier: planifierCanaux } = require('./jeux-canaux');
 function jeuxPour(u) {
   const l = [{ ...jeuxCanaux.vue('carte', u.role === 'admin'), titre: config.carte.titre || 'Carte live', modifiable: u.role === 'admin' }];
+  if (adrasec.actif()) {
+    const codes = u.role === 'admin' ? adrasec.groupes().map((g) => g.code) : adrasec.groupesDe(u);
+    for (const code of codes) {
+      const G = adrasec.groupePour(u, code);
+      if (G) l.push({ ...jeuxCanaux.vue('adrasec:' + code, G.estResponsable(u)), titre: G.g.nom, modifiable: G.estResponsable(u) });
+    }
+  }
   return l.filter((j) => j.canaux.length || j.modifiable);
 }
 const routeCompte = (f) => async (req, res) => {
@@ -4363,6 +4444,7 @@ app.put('/api/jeux-canaux/carte', (req, res) => {
 // Portées qu'un compte a le droit d'écrire sur sa radio
 function porteesPermises(u) {
   const l = ['carte'];
+  if (adrasec.actif()) { if (u.role === 'admin') l.push(...adrasec.groupes().map((g) => 'adrasec:' + g.code)); else l.push(...adrasec.groupesDe(u).map((c) => 'adrasec:' + c)); }
   return l;
 }
 // Radio d'une passerelle de page, si elle appartient à ce compte (un administrateur : aussi le module principal)
@@ -4538,6 +4620,259 @@ app.get('/api/urgence/journal.csv', (req, res) => {
     res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${x.nom}"`, 'Cache-Control': 'no-store' }).send('\ufeff' + x.texte);
   } catch (e) { res.status(404).json({ erreur: e.message }); }
 });
+// ---- Espaces « Secours » : couverture radio d'un événement ou volet radio d'un plan d'urgence local ----------
+// Séparés de tout le reste (voir secours.js) : un fichier par espace, des comptes qui n'existent que dans ce fichier,
+// un cookie à part (secours_session). Aucune de ces routes ne lit la session de la carte, sauf la gestion des
+// espaces (/api/secours-admin), réservée aux administrateurs de la carte, qui ne donne accès à aucun contenu.
+const secours = require('./secours').creerSecours({ config, journal,
+  // Envois d'un espace vers le terrain : toujours un message direct au nœud d'une équipe, jamais recopié dans les
+  // messages de la carte (discret)
+  radio: {
+    connecte: () => { try { return !!signalements.canaux().mt.connecte; } catch { return false; } },
+    envoyerTexte: ({ texte, dest, canal }, auteur) => administration.envoyerTexte({ texte, dest, canal, discret: true }, auteur),
+    etatEnvoi: (id) => administration.etatEnvoi(id),
+    canaux: () => { try { return signalements.canaux().mt.canaux; } catch { return []; } },
+  },
+  courriel,
+  santeDe: (num) => { try { const r = reqSanteSecours.get(num >>> 0); return r ? { batterie: r.batterie, tension: r.tension, heure: r.heure_telemetrie } : null; } catch { return null; } },
+  traceDe: (num, depuis) => { try { return reqTraceSecours.all(num >>> 0, depuis); } catch { return []; } },
+  noeudsCarte: () => reqNoeudsSecours.all().map((n) => ({ num: n.num, court: n.nom_court, long: n.nom_long, vu: n.dernier_vu })),
+  nomDe: (n) => { const r = reqNomSig.get(n >>> 0); return r && (r.nom_long || r.nom_court); },
+  positionDe: (num) => { try { const r = reqPosEquipe.get(num >>> 0); return r && r.lat != null ? { lat: r.lat, lon: r.lon, heure: r.heure_position || 0 } : null; } catch { return null; } } });
+const reqSanteSecours = stockage.db.prepare('SELECT batterie, tension, heure_telemetrie FROM noeuds WHERE num = ?');
+const reqTraceSecours = stockage.db.prepare('SELECT lat, lon, heure FROM positions WHERE num = ? AND heure >= ? ORDER BY heure LIMIT 5000');
+const reqNoeudsSecours = stockage.db.prepare('SELECT num, nom_court, nom_long, dernier_vu FROM noeuds ORDER BY dernier_vu DESC LIMIT 3000');
+const adminSecours = (f) => (req, res) => {
+  const u = utilisateur(req);
+  if (!u || u.role !== 'admin') return res.status(403).json({ erreur: 'Réservé aux administrateurs de la carte' });
+  try { res.set('Cache-Control', 'no-store').json(f(req, req.body || {}, nomCompte(u))); } catch (e) { res.status(400).json({ erreur: e.message }); }
+};
+app.get('/api/secours-admin/espaces', adminSecours(() => ({ espaces: secours.lister() })));
+// Sélecteur de nœuds : ceux que la carte connaît (et l'espace qui les a déjà), canaux du module, organisations proposées
+app.get('/api/secours-admin/selecteur', adminSecours(() => secours.selecteur()));
+app.post('/api/secours-admin/espaces', adminSecours((req, b, auteur) => { secours.creer(b, auteur); return { espaces: secours.lister() }; }));
+app.patch('/api/secours-admin/espaces/:code', adminSecours((req, b, auteur) => { secours.modifier(req.params.code, b, auteur); return { espaces: secours.lister() }; }));
+app.delete('/api/secours-admin/espaces/:code', adminSecours((req, b, auteur) => { secours.supprimer(req.params.code, auteur); return { espaces: secours.lister() }; }));
+app.get(['/secours', '/secours.html', '/secours/:code'], envoyerPage('secours.html'));
+const sessionSecours = (req) => { const x = secours.session(lireCookie(req, 'secours_session')); return x && x.espace.code === String(req.params.code || '').toLowerCase() ? x : null; };
+const cookieSecours = (req, valeur, duree) => `secours_session=${encodeURIComponent(valeur)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${duree}${req.secure ? '; Secure' : ''}`;
+// Membre d'un espace (session de cet espace-là) ; « responsable » : gestion des équipes, des comptes, des réglages
+const routeSecours = (f, { responsable = false } = {}) => async (req, res) => {
+  const x = sessionSecours(req);
+  if (!x) return res.status(401).json({ erreur: 'Connexion à cet espace requise' });
+  if (responsable && !x.espace.estResponsable(x.compte)) return res.status(403).json({ erreur: 'Réservé aux responsables de cet espace' });
+  try { res.set('Cache-Control', 'no-store').json(await f(req, req.body || {}, x.espace, x.compte)); } catch (e) { res.status(400).json({ erreur: e.message }); }
+};
+// Ce qu'un visiteur non connecté apprend d'un espace dont il a l'adresse : son nom et son type, rien d'autre
+app.get('/api/secours/:code/acces', (req, res) => {
+  const e = secours.espace(req.params.code);
+  if (!e) return res.status(404).json({ erreur: 'Aucun espace à cette adresse' });
+  const x = sessionSecours(req), d = e.decrire();
+  res.set('Cache-Control', 'no-store').json({ code: d.code, nom: d.nom, genre: d.genre, connecte: !!x, identifiant: x ? x.compte.identifiant : null,
+    carte: { centre: [config.carte.centreLat, config.carte.centreLon], zoom: config.carte.zoom, tuiles: config.carte.tuiles } });
+});
+app.post('/api/secours/:code/connexion', (req, res) => {
+  const e = secours.espace(req.params.code);
+  if (!e) return res.status(404).json({ erreur: 'Aucun espace à cette adresse' });
+  if (limiter('secours:' + req.ip, false)) return res.status(429).json({ erreur: 'Trop de tentatives, réessayez dans 15 minutes' });
+  const b = req.body || {};
+  try {
+    const compte = e.comptes.connecter(b.identifiant, b.motDePasse, b.code);
+    res.setHeader('Set-Cookie', cookieSecours(req, secours.jeton(e, compte), e.comptes.DUREE_SESSION / 1000));
+    res.json({ ok: true });
+  } catch (err) { limiter('secours:' + req.ip); res.status(401).json({ erreur: err.message }); }
+});
+app.post('/api/secours/:code/deconnexion', (req, res) => { res.setHeader('Set-Cookie', cookieSecours(req, '', 0)); res.json({ ok: true }); });
+// État complet de l'espace ; ?rev= : la page l'appelle toutes les quelques secondes et ne reçoit le détail que s'il a
+// changé (les positions des équipes, elles, sont toujours renvoyées : elles bougent sans rien écrire)
+app.get('/api/secours/:code/etat', routeSecours((req, b, e, compte) => {
+  const v = e.etat(compte);
+  return String(req.query.rev || '') === String(v.rev) ? { rev: v.rev, inchange: true, equipes: v.equipes.map((q) => ({ id: q.id, position: q.position, etat: q.etat, sante: q.sante })), accuses: e.accuses(), radioConnectee: v.radio.connecte, radioTombee: v.radio.tombee } : v;
+}));
+// Nœuds de l'espace : ce sont ses responsables qui les choisissent dans la liste des nœuds de la carte (⚙️ Gestion)
+app.get('/api/secours/:code/selecteur', routeSecours((req, b, e) => secours.selecteurEspace(e.code), { responsable: true }));
+app.post('/api/secours/:code/noeuds', routeSecours((req, b, e, compte) => secours.noeudsEspace(e.code, b, e.signature(compte)), { responsable: true }));
+// Organisations de l'espace (associations, services engagés…), repères sur la carte, trajets, rapport de fin
+app.post('/api/secours/:code/organisations', routeSecours((req, b, e) => e.majOrganisation(null, b), { responsable: true }));
+app.patch('/api/secours/:code/organisations/:id', routeSecours((req, b, e) => e.majOrganisation(req.params.id, b), { responsable: true }));
+const gardeReperes = (e, compte) => { if (!e.peutEnvoyer(compte)) throw new Error('Repères réservés aux responsables et au poste de coordination'); };
+app.post('/api/secours/:code/reperes', routeSecours((req, b, e, compte) => { gardeReperes(e, compte); return e.majRepere(null, b, e.signature(compte)); }));
+app.patch('/api/secours/:code/reperes/:id', routeSecours((req, b, e, compte) => { gardeReperes(e, compte); return e.majRepere(req.params.id, b, e.signature(compte)); }));
+app.post('/api/secours/:code/reperes/:id/diffuser', routeSecours((req, b, e, compte) => e.diffuserRepere(req.params.id, b, compte)));
+app.get('/api/secours/:code/equipes/:id/trace', routeSecours((req, b, e) => e.trace(req.params.id, req.query.heures)));
+app.get('/api/secours/:code/rapport.html', (req, res) => {
+  const x = sessionSecours(req);
+  if (!x) return res.status(401).json({ erreur: 'Connexion à cet espace requise' });
+  if (!x.espace.estResponsable(x.compte)) return res.status(403).json({ erreur: 'Réservé aux responsables de cet espace' });
+  try {
+    const r = x.espace.rapport();
+    res.set({ 'Content-Type': 'text/html; charset=utf-8', 'Content-Disposition': `attachment; filename="${r.nom}"`, 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" }).send(r.html);
+  } catch (err) { res.status(400).json({ erreur: err.message }); }
+});
+app.put('/api/secours/:code/reglages', routeSecours((req, b, e) => e.reglages(b), { responsable: true }));
+app.post('/api/secours/:code/equipes', routeSecours((req, b, e) => e.majEquipe(null, b), { responsable: true }));
+app.patch('/api/secours/:code/equipes/:id', routeSecours((req, b, e) => e.majEquipe(req.params.id, b), { responsable: true }));
+// État d'une équipe : un équipier change celui de la sienne, un responsable celui de toutes
+app.put('/api/secours/:code/equipes/:id/etat', routeSecours((req, b, e, compte) => {
+  if (!e.estResponsable(compte) && e.equipeDe(compte) !== req.params.id) throw new Error('Vous ne pouvez changer que l’état de votre équipe');
+  return e.changerEtat(req.params.id, b.etat, e.signature(compte));
+}));
+app.post('/api/secours/:code/interventions', routeSecours((req, b, e, compte) => e.majIntervention(null, b, e.signature(compte))));
+app.patch('/api/secours/:code/interventions/:id', routeSecours((req, b, e, compte) => e.majIntervention(req.params.id, b, e.signature(compte))));
+app.post('/api/secours/:code/interventions/:id/diffuser', routeSecours((req, b, e, compte) => e.diffuserIntervention(req.params.id, b, compte)));
+app.post('/api/secours/:code/envoi', routeSecours((req, b, e, compte) => e.envoyer(compte, b)));
+app.post('/api/secours/:code/main-courante', routeSecours((req, b, e, compte) => e.ajouterMc(b, compte)));
+app.get('/api/secours/:code/main-courante.csv', (req, res) => {
+  const x = sessionSecours(req);
+  if (!x) return res.status(401).json({ erreur: 'Connexion à cet espace requise' });
+  res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="main-courante-${x.espace.code}-${new Date().toISOString().slice(0, 10)}.csv"`, 'Cache-Control': 'no-store' }).send('﻿' + x.espace.csvMc());
+});
+app.post('/api/secours/:code/comptes', routeSecours((req, b, e) => { const c = e.creerCompte(b, !!b.responsable); return { ok: true, id: c.id }; }, { responsable: true }));
+app.patch('/api/secours/:code/comptes/:id', routeSecours((req, b, e, compte) => e.majCompte(req.params.id, b, compte), { responsable: true }));
+app.put('/api/secours/:code/mot-de-passe', routeSecours((req, b, e, compte) => {
+  e.comptes.changerMotDePasse(compte.id, b.ancien, b.nouveau);
+  // Changer de mot de passe ferme les autres sessions du compte : celle-ci est rouverte aussitôt
+  req.res.setHeader('Set-Cookie', cookieSecours(req, secours.jeton(e, compte), e.comptes.DUREE_SESSION / 1000));
+  return { ok: true };
+}));
+// ---- Groupes radioamateur (généralisation de la section « ADRASEC » française) : radiogoniométrie, main courante,
+// Winlink par Pat. Un groupe a un nom libre et une zone facultative (texte libre) ; un compte peut appartenir à
+// plusieurs groupes à la fois. Voir adrasec.js : seule la clé d'appartenance change (groupe libre, pas un département).
+const radioPointAdrasec = async ({ texte, canal, ...p }) => {
+  signalements.envoyerPoint({ ...p, canal });
+  if (texte) { await new Promise((r) => setTimeout(r, 400)); administration.envoyerTexte({ texte: signalements.couper(texte, 200), canal }, 'Groupe radio'); }
+};
+const adrasec = require('./adrasec').creerAdrasec({ config, journal, diffuser, radioPoint: radioPointAdrasec,
+  // Canaux déclarés par un groupe : le message radio d'un opérateur membre de plusieurs groupes va à celui du canal utilisé
+  canauxSection: (code) => jeuxCanaux.vue('adrasec:' + code).canaux.map((c) => c.nom),
+  // Options d'un groupe : messages aux équipes (sur un canal, avec accusé), batterie et trajets des nœuds des membres
+  radioTexte: ({ texte, canal }, auteur) => administration.envoyerTexte({ texte, canal }, auteur), etatEnvoi: (n) => administration.etatEnvoi(n),
+  radioConnecte: () => { try { return !!signalements.canaux().mt.connecte; } catch { return false; } },
+  santeDe: (num) => { try { const r = reqSanteSecours.get(num >>> 0); return r ? { batterie: r.batterie, tension: r.tension, heure: r.heure_telemetrie } : null; } catch { return null; } },
+  traceDe: (num, depuis) => { try { return reqTraceSecours.all(num >>> 0, depuis); } catch { return []; } },
+  // Équipe d'un groupe supprimée (ou le groupe lui-même) : ses secteurs d'alerte la perdent, comme pour une équipe de la carte
+  surEquipeSupprimee: (cle) => { if (secteursAlerte.equipeSupprimee(cle)) planifierRafraichir(); },
+  nomDe: (n) => { const r = reqNomSig.get(n >>> 0); return r && (r.nom_long || r.nom_court); }, positionDe: (num) => { try { const r = reqPosEquipe.get(num >>> 0); return r && r.lat != null ? { lat: r.lat, lon: r.lon, heure: r.heure_position || 0 } : null; } catch { return null; } } });
+const winlink = require('./winlink').creerWinlink({ journal });
+// Statut de connexion et nouveau courrier, poussés par Pat en temps réel : relayés aux navigateurs autorisés sans
+// qu'ils aient à rouvrir l'onglet Winlink (voir winlink.js, et public/adrasec.js côté client)
+winlink.surEvenement((evt) => diffuserWinlink(evt));
+// Groupe radioamateur du compte (un membre de plusieurs groupes, ou un administrateur de la carte, choisit celui qu'il
+// consulte : ?g=RC1) ; membre, responsable ou administrateur de la carte, qui règle le groupe même désactivé
+const routeAdrasec = (f, { admin = false, licencie = false } = {}) => async (req, res) => {
+  const u = utilisateur(req);
+  if (!u) return res.status(401).json({ erreur: 'Connexion requise' });
+  if (!(u.role === 'admin' || adrasec.estMembre(u))) return res.status(403).json({ erreur: 'Réservé aux membres d’un groupe radioamateur' });
+  const G = adrasec.groupePour(u, String(req.query.g || '').slice(0, 8) || null);
+  if (!G) return res.status(404).json({ erreur: 'Aucun groupe radioamateur créé sur cette carte : créez-en un dans l’onglet Gestion', aucune: true });
+  if (admin && !G.estResponsable(u)) return res.status(403).json({ erreur: `Réservé aux responsables de ${G.g.nom}` });
+  if (licencie && !G.estLicencie(u)) return res.status(403).json({ erreur: 'Réservé aux radioamateurs licenciés (indicatif validé par un responsable ou un administrateur)' });
+  try { res.set('Cache-Control', 'no-store').json(await f(req, req.body || {}, u, G)); } catch (e) { res.status(400).json({ erreur: e.message }); }
+};
+app.get('/adrasec', envoyerPage('adrasec.html'));
+app.get('/adrasec.html', envoyerPage('adrasec.html'));
+app.get('/api/adrasec/acces', (req, res) => {
+  const u = utilisateur(req), dm = adrasec.demandeDe(u), mien = adrasec.groupeDe(u);
+  res.set('Cache-Control', 'no-store').json({ nom: mien ? adrasec.nomGroupe(mien) : 'Groupe radioamateur', actif: adrasec.actif(), connecte: !!u, identifiant: u ? u.identifiant : null, indicatif: u ? u.indicatif || null : null,
+    demande: dm ? { heure: dm.heure, nomGroupe: dm.nomGroupe } : null, groupes: adrasec.groupes().map((x) => ({ code: x.code, nom: x.nom })), inscriptions: config.inscriptions, acces: !!u && (u.role === 'admin' || adrasec.estMembre(u)) });
+});
+// Demande d'adhésion : tout compte connecté de la carte peut la faire, pour le groupe de son choix ; le responsable l'accepte
+app.post('/api/adrasec/demande', (req, res) => { const u = utilisateur(req); if (!u) return res.status(401).json({ erreur: 'Connexion requise' }); try { res.json(adrasec.demander(u, req.body || {})); } catch (e) { res.status(400).json({ erreur: e.message }); } });
+app.delete('/api/adrasec/demandes/:compte', routeAdrasec((req, b, u, G) => G.refuserDemande(req.params.compte, nomCompte(u)), { admin: true }));
+// Groupes hébergés (administrateur de la carte) : création, nom, suppression
+app.put('/api/adrasec/groupes/:code', (req, res) => { const u = utilisateur(req); if (!u || u.role !== 'admin') return res.status(403).json({ erreur: 'Réservé aux administrateurs de la carte' }); try { res.json(adrasec.majGroupe(req.params.code, req.body || {}, nomCompte(u))); } catch (e) { res.status(400).json({ erreur: e.message }); } });
+app.get('/api/adrasec/canaux', routeAdrasec((req, b, u, G) => ({ ...jeuxCanaux.vue('adrasec:' + G.g.code, G.estResponsable(u)), modifiable: G.estResponsable(u) })));
+app.put('/api/adrasec/canaux', routeAdrasec((req, b, u, G) => jeuxCanaux.definir('adrasec:' + G.g.code, b.canaux, nomCompte(u)), { admin: true }));
+app.get('/api/adrasec/roles', (req, res) => { const u = utilisateur(req); if (!u || u.role !== 'admin') return res.status(403).json({ erreur: 'Réservé aux administrateurs de la carte' }); res.set('Cache-Control', 'no-store').json(adrasec.rolesComptes()); });
+app.put('/api/adrasec/roles/:compte', (req, res) => { const u = utilisateur(req); if (!u || u.role !== 'admin') return res.status(403).json({ erreur: 'Réservé aux administrateurs de la carte' }); try { res.json(adrasec.roleCompte(req.params.compte, req.body || {}, nomCompte(u))); } catch (e) { res.status(400).json({ erreur: e.message }); } });
+app.get('/api/adrasec', routeAdrasec((req, b, u, G) => ({ ...adrasec.vue(u, comptes.lister(), G), winlink: { configure: winlink.actif(), autorise: winlinkAutorise(u, G), adrasec: adrasec.nomGroupe(adrasecWinlink()) } })));
+// Réglages : activation sur la carte (administrateur) ; nom et conservation du groupe (responsable)
+app.put('/api/adrasec/reglages', (req, res, next) => {
+  const u = utilisateur(req), b = req.body || {};
+  if (b.actif === undefined) return next();
+  if (!u || u.role !== 'admin') return res.status(403).json({ erreur: 'Réservé aux administrateurs de la carte' });
+  const r = adrasec.reglagesGlobaux({ actif: b.actif });
+  if (b.nom === undefined && b.conservationJours === undefined) return res.json(r);
+  next();
+}, routeAdrasec((req, b, u, G) => (b.nom !== undefined || b.conservationJours !== undefined || b.options !== undefined || b.macros !== undefined ? G.reglages(b) : { ok: true }), { admin: true }));
+// Points de rassemblement (tout membre), messages aux équipes par radio et trajets des membres (options du groupe)
+app.post('/api/adrasec/reperes', routeAdrasec((req, b, u, G) => G.majRepere(null, b, u)));
+app.patch('/api/adrasec/reperes/:id', routeAdrasec((req, b, u, G) => G.majRepere(req.params.id, b, u)));
+app.post('/api/adrasec/reperes/:id/diffuser', routeAdrasec((req, b, u, G) => G.diffuserRepere(req.params.id, b, u)));
+app.post('/api/adrasec/messages', routeAdrasec((req, b, u, G) => { G.envoyerMessage(u, b); return { ok: true }; }));
+app.get('/api/adrasec/membres/:compte/trace', routeAdrasec((req, b, u, G) => G.trace(req.params.compte, req.query.heures)));
+app.put('/api/adrasec/membres/:compte', routeAdrasec((req, b, u, G) => G.majMembre(req.params.compte, b, nomCompte(u), u.role === 'admin'), { admin: true }));
+app.post('/api/adrasec/equipes', routeAdrasec((req, b, u, G) => G.majEquipe(null, b), { admin: true }));
+app.patch('/api/adrasec/equipes/:id', routeAdrasec((req, b, u, G) => G.majEquipe(req.params.id, b), { admin: true }));
+app.post('/api/adrasec/main-courante', routeAdrasec((req, b, u, G) => G.ajouterMc(u, b)));
+app.get('/api/adrasec/main-courante.csv', (req, res) => {
+  const u = utilisateur(req);
+  const G = u && (u.role === 'admin' || adrasec.estMembre(u)) ? adrasec.groupePour(u, String(req.query.g || '').slice(0, 8) || null) : null;
+  if (!G) return res.status(403).json({ erreur: 'Réservé au groupe' });
+  res.set('Content-Type', 'text/csv; charset=utf-8').set('Content-Disposition', `attachment; filename="main-courante-${G.g.code}-${new Date().toISOString().slice(0, 10)}.csv"`).send(G.csvMc());
+});
+// Transfert du groupe vers une autre carte : export d'un fichier ici, import là-bas (responsable ou administrateur de
+// la carte). Le fichier emporte équipes, fiches métier, main courante, recherches et relevés.
+// Aucun compte, mot de passe, condensat ni jeton (pas même celui d'un lien terrain) : chacun crée son compte sur la
+// carte d'arrivée par le lien d'invitation, et sa fiche métier l'y attend.
+app.get('/api/adrasec/export.json', (req, res) => {
+  const u = utilisateur(req);
+  const G = u && (u.role === 'admin' || adrasec.estMembre(u)) ? adrasec.groupePour(u, String(req.query.g || '').slice(0, 8) || null) : null;
+  if (!G) return res.status(403).json({ erreur: 'Réservé au groupe' });
+  if (!G.estResponsable(u)) return res.status(403).json({ erreur: `Réservé aux responsables de ${G.g.nom}` });
+  const doc = G.exporter();
+  audit.noter(nomCompte(u), req.ip, 'Groupe radio : groupe exporté', `${G.g.nom} · ${doc.membres.length} fiche(s), ${doc.equipes.length} équipe(s), ${doc.mainCourante.length} entrée(s) de main courante, ${doc.recherches.length} recherche(s), ${doc.releves.length} relevé(s)`, true);
+  res.set('Content-Type', 'application/json; charset=utf-8').set('Cache-Control', 'no-store')
+    .set('Content-Disposition', `attachment; filename="adrasec-${G.g.code}-${new Date().toISOString().slice(0, 10)}.json"`)
+    .send(JSON.stringify(doc, null, 1));
+});
+app.post('/api/adrasec/import', routeAdrasec((req, b, u, G) => {
+  const r = G.importer(b.fichier, comptes.lister(), { appliquer: !!b.appliquer }, nomCompte(u));
+  if (b.appliquer) audit.noter(nomCompte(u), req.ip, 'Groupe radio : groupe importé', `${G.g.nom} ← ${r.section} · ${r.rattaches.length} rattaché(s), ${r.attentes.length} en attente, ${r.equipesCreees.length} équipe(s), ${r.mainCourante.nouvelles} entrée(s) de main courante, ${r.recherches.nouvelles} recherche(s), ${r.releves.nouveaux} relevé(s)`, true);
+  return r;
+}, { admin: true }));
+app.delete('/api/adrasec/attentes/:id', routeAdrasec((req, b, u, G) => G.retirerAttente(String(req.params.id), nomCompte(u)), { admin: true }));
+app.post('/api/adrasec/recherches', routeAdrasec((req, b, u, G) => G.majRecherche(null, b, u)));
+app.patch('/api/adrasec/recherches/:id', routeAdrasec((req, b, u, G) => G.majRecherche(req.params.id, b, u)));
+app.post('/api/adrasec/releves', routeAdrasec((req, b, u, G) => G.ajouterReleve(u, b)));
+app.delete('/api/adrasec/releves/:id', routeAdrasec((req, b, u, G) => G.retirerReleve(u, req.params.id)));
+app.patch('/api/adrasec/releves/:id', routeAdrasec((req, b, u, G) => G.majReleve(u, req.params.id, b)));
+// Canaux du module radio de la carte (choix du canal d'une diffusion). Adresse à part : /api/adrasec/canaux est le
+// jeu de canaux du groupe, déclaré plus haut, et masquait cette route.
+app.get('/api/adrasec/canaux-radio', routeAdrasec(() => { try { return signalements.canaux().mt; } catch { return { connecte: false, canaux: [] }; } }));
+app.post('/api/adrasec/recherches/:id/diffuser', routeAdrasec((req, b, u, G) => G.diffuserBalise(req.params.id, b, u)));
+app.get('/api/adrasec/qr', routeAdrasec(async (req) => ({ qr: await require('qrcode').toDataURL(String(req.query.u || '').slice(0, 300), { margin: 1, width: 240 }) })));
+app.post('/api/adrasec/recherches/:id/lien', routeAdrasec((req, b, u, G) => G.creerLien(req.params.id, u)));
+app.delete('/api/adrasec/recherches/:id/lien', routeAdrasec((req, b, u, G) => G.couperLien(req.params.id, u)));
+// Lien terrain : lecture seule, sans compte (jeton secret de 128 bits, valable jusqu'à la clôture de la recherche)
+app.get('/terrain/:jeton', envoyerPage('terrain.html'));
+app.get('/api/terrain/:jeton', (req, res) => {
+  const v = adrasec.vueTerrain(req.params.jeton);
+  if (!v) return res.status(404).json({ erreur: 'Lien terrain expiré ou recherche terminée' });
+  res.set('Cache-Control', 'no-store').set('Referrer-Policy', 'no-referrer').json(v);
+});
+// Boîte Winlink : réservée au groupe qui utilise la station (PAT_GROUPE_RADIO) et aux administrateurs de la carte ;
+// rédaction et sessions : radioamateurs licenciés de ce groupe
+const adrasecWinlink = () => String(process.env.PAT_GROUPE_RADIO || '').trim().toUpperCase();
+const winlinkAutorise = (u, G) => u.role === 'admin' || G.g.code === adrasecWinlink();
+// Même contrôle, mais sans « vue » de groupe déjà choisie (?g=) : utilisé pour filtrer la diffusion WebSocket en
+// direct, dès la connexion du navigateur (voir wss.on('connection', ...) et diffuserWinlink ci-dessous)
+const compteAutoriseWinlink = (u) => !!u && (u.role === 'admin' || (!!adrasecWinlink() && adrasec.groupesDe(u).includes(adrasecWinlink())));
+const gardeWinlink = (f) => (req, b, u, G) => { if (!winlinkAutorise(u, G)) throw new Error(`La station Winlink de cette carte est réservée à ${adrasec.nomGroupe(adrasecWinlink())}`); return f(req, b, u, G); };
+app.get('/api/adrasec/winlink/etat', routeAdrasec(gardeWinlink(() => winlink.etat())));
+app.get('/api/adrasec/winlink/boite/:nom', routeAdrasec(gardeWinlink((req) => winlink.boite(req.params.nom))));
+app.get('/api/adrasec/winlink/boite/:nom/:mid', routeAdrasec(gardeWinlink((req) => winlink.message(req.params.nom, req.params.mid))));
+app.get('/api/adrasec/winlink/passerelles', routeAdrasec(gardeWinlink((req) => winlink.passerelles({ mode: String(req.query.mode || '').slice(0, 20), bande: String(req.query.bande || '').slice(0, 10) }))));
+app.post('/api/adrasec/winlink/envoyer', routeAdrasec(gardeWinlink(async (req, b, u, G) => {
+  const r = await winlink.envoyer({ ...b, signature: `${G.signature(u)} · ${G.g.nom}` });
+  G.ajouterMc(u, { texte: `Winlink : message « ${String(b.sujet || '').slice(0, 80)} » déposé pour ${String(b.a || '').slice(0, 80)}`, type: 'message-emis' });
+  return r;
+}), { licencie: true }));
+app.post('/api/adrasec/winlink/session', routeAdrasec(gardeWinlink(async (req, b, u, G) => {
+  const r = await winlink.session(b.cible, G.signature(u));
+  G.ajouterMc(u, { texte: `Winlink : session ${String(b.cible).split('?')[0]} terminée${r.recus != null ? `, ${r.recus} message(s) reçu(s)` : ''}`, type: 'information' });
+  return r;
+}), { licencie: true }));
 // Demande de position à un ou plusieurs nœuds (gestionnaire) : le nœud répond avec sa position
 app.post('/api/demander-position', async (req, res) => {
   const u = utilisateur(req);
@@ -5439,6 +5774,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => {
     journal('Arrêt…');
     try { secteursAlerte.arreter(); urgence.arreter(); } catch { /* rien à enregistrer */ }
+    try { winlink.arreter(); } catch { /* rien à enregistrer */ }
     publicateurMc.fermer();
     clientMqtt.end(true);
     stockage.db.close();

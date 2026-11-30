@@ -2,6 +2,116 @@
 
 The section of each version is copied as is into the GitHub release notes.
 
+## 1.14.3
+
+### 🖱️ Enriched right-click menu, and UTM coordinates
+- **The map's right-click context menu gains six quick-read actions**, ahead of the existing ones (coverage, link, profile): center/zoom on the point, copy a link that reopens the map there, read the point's altitude (without running a full coverage calculation — works on both the French IGN relief and the worldwide Copernicus relief), find the nearest Meshtastic/MeshCore node, show the place name at that point, and export the point as GPX. The menu stays generic and reusable for future actions.
+- **UTM coordinates join GPS/DMS/DFCI** everywhere those formats already showed up (node sheets, sites, high points…), not just in the new menu. DFCI (the French grid used by firefighters) keeps disabling itself outside metropolitan France, as before.
+- Place name lookup uses Photon (OpenStreetMap), the same service already used for address search, instead of a France-only API.
+
+### 🌍 Country picker: fix for custom-named zones
+- A zone saved with a chosen name (e.g. "Texas, United States") no longer gets silently overwritten by its raw coordinates ("30°N–31°N · 98°W–97°W") the next time it's displayed.
+
+## 1.14.2
+
+### 🌍 Country picker: real two-level selection (Continent → Country)
+- The "🌍 Outside France: choose the position…" dialog's country list — until 1.14.1 shown as one single dropdown with countries merely grouped by continent (optgroups) — is now a real two-step picker: choose the **Continent** first (Europe, Africa, Americas, Asia, Oceania), and the "Country" list then only shows that continent's countries.
+- For the United States, Canada and Australia, the state/province/territory checklist still appears afterwards exactly as before, once the country is chosen.
+
+### 🌐 Complete English translations
+- All server-side texts introduced by the recent Secours-space, generalized radio-group, and Winlink/Pat features (~240 strings) are now translated in `i18n-en.json`. The other 13 languages still fall back to English for anything they don't have their own translation for, as before.
+
+## 1.14.1
+
+### 🇫🇷 World edition: French départements out of the way by default
+- The "Department" dropdown on the World edition used to always list the "France (IGN relief)" group (96 départements) alongside the world zone options, even though almost nobody running the World edition needs it. It's now hidden by default, replaced with a "🇫🇷 Also show French départements…" entry that reveals it on demand — unless the zone already configured is itself a French département, in which case it stays visible right away.
+
+### 🌍 Country picker grouped by continent
+- The "🌍 Outside France: choose the position…" dialog listed its ~250 countries in one single flat list, long to scroll through. They're now grouped by continent (Europe, Africa, Americas, Asia, Oceania), each group keeping the previous alphabetical order.
+
+## 1.14.0
+
+### 🇨🇦🇦🇺 Custom zone: now also Canada and Australia
+- The "custom zone" checklist (**Réglages › Département › Zone sur mesure**) introduced for US states in 1.13.0 now also covers **Canada** (10 provinces + 3 territories) and **Australia** (6 states + 2 mainland territories): pick the country first, then check one region, or several that touch, exactly as for the United States.
+- Contours come from Natural Earth (public domain, 10 m admin-1 boundaries), simplified to keep each country's file in the same order of magnitude as the US one. A few small, remote island territories are left out on purpose (Jervis Bay Territory, Macquarie Island, Ashmore and Cartier Islands, Lord Howe Island): merging them into their parent state/province would have inflated its bounding box for no practical gain — see `wiki/Conception-zones-multi-regions.md` for the detail.
+- The mechanism itself (code format, union of contours, contiguity warning, memory guard before saving) is now one generic module (`src/regionsPays.js`) shared by all three countries instead of being duplicated — `src/etatsUS.js` keeps working unchanged for any `US-CA+NV+OR`-style zone already in production.
+- `GET /api/etats-us` still answers as before (back-compat); the interface now also uses `GET /api/regions-pays` and `GET /api/regions/:pays`.
+- `DEPARTEMENT=CA-ON+QC` / `AU-NSW+VIC`-style values also work directly in `.env`.
+- **Memory guard raised so every region fits alone**: a few Canadian provinces/territories and Australian states (Nunavut being by far the largest, ≈ 9.16 Mkm² bounding box) are far bigger than any single US state. `RELIEF_CELLULES_MAX`'s default is raised from 32 M to **160 M cells** (≈ 10 Mkm²) so each one of them — even Nunavut, with about 9 % margin — now loads on its own with the out-of-the-box settings; only a combination of several very large regions (e.g. several large US states at once, or two huge Australian states together) is still refused. Memory actually used stays proportional to the real size of the chosen zone, never to this ceiling — a French department or a single average-sized state/province uses exactly as much RAM as before.
+- **New, non-blocking log line for a very large zone**: past a second, lower threshold (25 M cells by default, ≈ 1.56 Mkm², about 50 times Gironde — the largest French department), the server logs, once, a clear recommendation ("zone très étendue : X Go de RAM recommandés") instead of leaving the administrator to guess after an out-of-memory crash. The same recommendation also appears in the Settings page before restarting, next to the contiguity warning. Both thresholds are configurable (`RELIEF_CELLULES_MAX`, `RELIEF_RAM_AVERTISSEMENT_SEUIL`), and setting either to `0` disables it.
+
+## 1.13.0
+
+### 🌍 Pick a country (and a US state) instead of typing coordinates
+- Setting up the map outside France ("Settings → Department → 🌍 Outside France: choose the position…") used to open a plain text prompt asking for latitude/longitude in decimal degrees — not friendly for a non-technical installer. It's now a small guided dialog: pick the **country** from a list of about 250, and, for the **United States**, a second list with the **50 states + DC**. The map works out the relief tile from that choice itself, exactly as before (same 1°×1° tile codes, same Copernicus relief).
+- Reference positions are a capital or a large city per country/state — approximate, but close enough to start from; the exact position can still be refined later.
+- A "**Enter precise coordinates…**" link keeps the old free-text prompt available for advanced users who want to type an exact latitude/longitude.
+- Canada and Australia still use a single reference point per country for now (no province/state breakdown yet).
+- For a country with a state list, a "**— Do not specify (general position of the country) —**" entry is available too, for someone who doesn't yet know their exact state: it uses the country's own reference position (the same one used when it has no state list at all). This still covers only a single 1°×1° tile, never the whole country — refine it later from Settings once the state is known.
+
+### 🇺🇸 Custom zone: one US state, or several that touch
+- **Réglages › Département › Zone sur mesure**: a checklist of up to 6 US states (reachable from the same "outside France" screen above, as the advanced path for the United States). The map's zone, contour, centering and relief then cover the union of the states you pick (e.g. "Californie + Nevada + Oregon"), instead of a single fixed 1°×1° square.
+- Relief switches to Copernicus DEM (as for any zone outside France). A size guard refuses a zone that would need too much memory for the relief grid (several very large western states combined), with a clear message — see `wiki/Conception-zones-multi-regions.md` for the limits assumed.
+- A soft warning (never blocking) appears if the chosen states don't look contiguous.
+- Alaska isn't offered yet (its territory crosses the 180° meridian, not handled by this first version); outside the US isn't covered yet either.
+- `DEPARTEMENT=US-CA+NV+OR` also works directly in `.env` for a first install.
+
+### 🔧 Clearer logs when the area is set by hand
+- If `reglages.json` already exists (the area has already been set once, from the wizard or the Settings page), the server now says clearly, once, at startup, that `ZONE_BBOX`/`DEPARTEMENT`/`ZONE_NOM` in the `.env` are ignored from then on — instead of silently keeping the old value with nothing in the log to explain why.
+- If the area code ends up neither a known French department, a valid worldwide tile (`MN50E004`-style), nor a custom US-states zone (`US-CA+NV+OR`-style) — most often from editing `reglages.json` by hand, bypassing the Settings page's checks — the server now logs a clear error at startup instead of silently loading the wrong terrain, or none at all.
+- A serial module that stays unplugged (or isn't passed through to the Docker container) no longer floods the log with the same "`/dev/ttyACM0` not found" line every 30 seconds: it's logged in full once, then only as an occasional reminder, until the module connects.
+- `wiki/Installation.md` (and its English translation) now says explicitly that `ZONE_BBOX`/`DEPARTEMENT`/`ZONE_NOM` only matter before the area is first set in the interface.
+
+## 1.12.0
+
+### 🔷 Shapes, not just colors, for Meshtastic nodes
+- **Legend and markers: one shape per category**, matching what MeshCore roles already had. Until now only color told apart relays, clients, muted/hidden clients, trackers/sensors and unknowns — hard to tell apart for colorblind users or on a small screen. Now: diamond for relays/routers, filled circle for clients, hollow ring for muted/hidden, triangle for trackers/sensors, square for unknowns.
+
+## 1.11.0
+
+### 📨 Winlink: live status over Pat's WebSocket
+- The Winlink status badge on the radio group page now updates **live**, no more reloading the tab: the map keeps a WebSocket connection to Pat (the Winlink client) and pushes a status event to the browser the moment a connection starts, ends, or new mail arrives. Only the status is pushed (connected/dialing/remote station) — never a message's subject or body, which stays behind the existing permission check.
+- Sent only to accounts allowed to see that station: members of the radio group that owns it, or map administrators.
+- If Pat is not configured, or is unreachable, this stays silent: no extra log noise, no failed reconnect attempts.
+
+### 🌍 English translations complete
+- The ~650 texts introduced by the Secours spaces and radio-group modules (previous two versions) are now translated in `i18n-en.json`. The other 13 languages still fall back to English for anything they don't have their own translation for, as before.
+
+## 1.10.0
+
+### 📻 Radio groups (formerly ADRASEC), direction finding and Winlink
+- Ported from the France edition's ADRASEC section (a French civil-defense body tied to a département) and generalized into a free-form **radio group**: an administrator creates a group with any name and an optional free-text area, and an operator can belong to several groups at once, each with its own teams and channels.
+- **Direction finding** (beacon search) routes readings to the right group the same way as before — only the membership key changed, from a fixed French département to a free-form group code (1–8 letters/digits/hyphens).
+- **Winlink mailbox** (via the Pat client) ported alongside: read mail, draft and send messages, launch a radio or Internet session, and look up nearby RMS gateways — restricted to the group's members, with message composing and radio sessions limited to licensed operators.
+- "President" renamed to "**Coordinator**" throughout; a "Radio group" checkbox and coordinator role were added to account management.
+- Integrated into the Operations hub ("Radio group" link).
+- Tested: syntax-checked, server started against a test setup (routes respond). Not yet tested: direction finding with a real field reading, a real Winlink mailbox, or a physical phone.
+
+## 1.9.0
+
+### 🆘 Secours spaces: radio coverage for an event or a local emergency plan
+- Ported from the France edition (`secours.js`) and generalized: separate, independent spaces (their own file, accounts and cookie), each covering the radio side of an event (festival, race, gathering) or of a local emergency plan.
+- Unchanged mechanics: pinned incidents, teams tracked live, a running log, INTER/FIN/DISPO radio roll-call, assembly points, an end-of-mission report, and several organizations sharing one space.
+- Generalized wording: the France-specific terms this module used (DPS, PCS) are replaced with neutral, country-agnostic language; organizations such as the Red Cross stay configurable examples, never a fixed list.
+- Integrated into the Operations hub ("Secours spaces" link, shown to administrators who create spaces).
+- Tested: syntax-checked, server started against a test setup (routes respond). Not yet tested: real field use, a physical phone.
+
+## 1.8.0
+
+### 🚨 "Operations" hub: emergency mode and alert zones in one place
+- **Emergency mode** and **Alert zones** are no longer two entries lost among 25 others in the Tools menu. They now have their own **"Operations"** tab above the panel, shown only to the accounts that can use at least one of them, with a short explanation under each tile instead of a bare button.
+- A **breadcrumb** ("Section › Tab") now sits above the tabs so you always know where you are, and lets you jump back to the section with one click.
+- Every Tools menu entry now carries its own display level (simple / operator / expert) directly in the page, instead of a separate list to keep in sync in the code: adding a new tool entry with the right level is now a one-line change.
+
+### 🗺️ Coverage plans: maximum altitude and combined site selection
+- The department plan, the budget plan and a hand-drawn zone plan can now exclude sites **above a chosen altitude** — useful where the highest points are bare rock or exposed ridgeline, often harder to reach and with nothing to bolt a mast to.
+- In any list of proposed sites (plan, budget plan, road sites, best sites), each site now has an **"Add to my selection"** checkbox. Check several (10 at most) and press **"Coverage of my selection"** to see their combined coverage, then **"Back to the list"** to return to the exact list you started from, checkboxes included.
+- The four collapsible blocks of the Coverage tab (plan, budget plan, road sites, relocate relays) are now foldable, with the plan open by default; your choices are remembered on this device so the tab doesn't need endless scrolling.
+
+### 📝 Field hints and in-app dialogs, shared across pages
+- Fields for a node number, a ham callsign, an MQTT broker address, a channel key, an e-mail address and more now show a short **inline hint** (what's expected, an example, and whether what you typed matches) the moment you focus them, instead of relying only on a rejected form after the fact.
+- The confirmation and text-entry dialogs, and the Markdown renderer used for the in-app help, now live in one shared file (`commun.js`) so that separate pages (not just the main map) can reuse them without duplicating the code.
+
 ## 1.7.1
 
 ### 🖥️ 64-bit system checked at install

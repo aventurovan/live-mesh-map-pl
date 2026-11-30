@@ -30,6 +30,16 @@ const PARAMS_LORA = {
   MESHCORE_FR: { sf: 6, bw: 62.5 }, // édition Południe : SF6
 };
 const SNR_LIMITE = { 5: -2.5, 6: -5, 7: -7.5, 8: -10, 9: -12.5, 10: -15, 11: -17.5, 12: -20 };
+function nombreEnv(nom, defaut) {
+  const v = process.env[nom];
+  if (v === undefined || v === '') return defaut;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : defaut;
+}
+// Lus une seule fois au chargement (pas à chaque appel de creerRelief) pour pouvoir être exportés et réutilisés
+// tels quels par server.js (avertissement affiché avant d'enregistrer une zone, sans attendre le redémarrage).
+const RELIEF_CELLULES_MAX = nombreEnv('RELIEF_CELLULES_MAX', 160_000_000);
+const RELIEF_RAM_AVERTISSEMENT_SEUIL = nombreEnv('RELIEF_RAM_AVERTISSEMENT_SEUIL', 25_000_000);
 
 // Perte de diffraction lame de couteau (ITU-R P.526)
 const diffraction = (v) => (v > -0.78 ? 6.9 + 20 * Math.log10(Math.sqrt((v - 0.1) ** 2 + 1) + v - 0.1) : 0);
@@ -110,6 +120,17 @@ const DROGI_DOJAZDOWE = false;
 const { MARGE_MONDE, estCodeMonde, contourMonde, nomMonde, grilleCopernicus } = require('./monde');
 const { creerRealisme } = require('./realisme');
 
+// Estimation grossière de la RAM à prévoir pour une grille de relief de cette taille (en cellules) : les trois
+// tableaux de base (altitudes en Float32, masque en Uint8, index de zone en Int32) demandent 9 octets/cellule ;
+// les calculs de couverture radio (cartes PNG, marges) peuvent en redemander autant, de façon transitoire,
+// pendant un calcul — d'où le facteur 2. Le gigaoctet ajouté ensuite couvre le reste (Node, le système, les
+// autres fonctions de la carte en parallèle) : marge volontairement généreuse plutôt qu'un chiffre optimiste
+// qui s'avérerait faux sur le terrain. Partagée avec server.js (avertissement avant d'enregistrer une zone).
+function estimerRam(cellules) {
+  const octets = cellules * 9 * 2 + 1_000_000_000;
+  return { octets, go: Math.max(1, Math.ceil(octets / 1e9)) };
+}
+
 // Rectangle englobant [sud, ouest, nord, est] d'un département (contour national)
 function rectangleDepartement(code) {
   const g = contourDepartement(code);
@@ -158,6 +179,24 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
   const nLat = Math.round((emprise.nord - emprise.sud) / pasLat) + 1;
   const nLon = Math.round((emprise.est - emprise.ouest) / pasLon) + 1;
   const aireCelleKm2 = 0.0625;
+  // Garde-fou mémoire : la grille (250 m de pas) grandit avec la surface de la zone ; trop grande, elle
+  // demanderait plusieurs Go rien que pour les tableaux de relief (Raspberry Pi, conteneur limité).
+  // RELIEF_CELLULES_MAX=0 désactive la limite.
+  const CELLULES_MAX = RELIEF_CELLULES_MAX;
+  if (CELLULES_MAX > 0 && nLat * nLon > CELLULES_MAX) {
+    throw new Error(`Zone trop grande pour le relief (${Math.round(nLat * nLon * aireCelleKm2).toLocaleString('fr')} km² à 250 m de résolution) : choisissez une zone plus petite, ou réglez RELIEF_CELLULES_MAX si la machine a assez de mémoire`);
+  }
+  // Avertissement (jamais bloquant) pour une zone très étendue : la mémoire réellement utilisée reste
+  // proportionnelle à la taille RÉELLE de la zone (pas au plafond ci-dessus, qui ne fait que refuser les cas
+  // extrêmes) — un département français ou un seul État/province de taille courante n'est donc pas concerné,
+  // quel que soit le plafond réglé. Seuil par défaut ≈ 25 000 000 cellules (≈ 1,56 Mkm², à peu près 50 fois la
+  // Gironde, le plus grand département français) : au-delà, le Raspberry Pi d'entrée de gamme habituel de la
+  // carte (512 Mo-1 Go) ne suffit plus. RELIEF_RAM_AVERTISSEMENT_SEUIL=0 désactive cet avertissement.
+  const SEUIL_AVERTISSEMENT = RELIEF_RAM_AVERTISSEMENT_SEUIL;
+  if (SEUIL_AVERTISSEMENT > 0 && nLat * nLon > SEUIL_AVERTISSEMENT) {
+    const { go } = estimerRam(nLat * nLon);
+    journal(`[Relief] zone très étendue (≈ ${Math.round(nLat * nLon * aireCelleKm2).toLocaleString('fr')} km² à 250 m de résolution) : ${go} Go de RAM recommandés (plus qu'un Raspberry Pi d'entrée de gamme).`);
+  }
 
   const realisme = creerRealisme(dossier, journal, suffixe, emprise);
   const pause = () => new Promise((r) => setImmediate(r));
@@ -767,7 +806,7 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
   const compter = (b) => { let n = 0; for (let w = 0; w < b.length; w++) { let x = b[w]; while (x) { x &= x - 1; n++; } } return n; };
   // realiste : zones protégées écartées, préférence pour les supports existants et le secteur proche (facteur de realisme.js)
   const facteurRealisme = (s, realiste) => (!realiste || !s.realisme ? 1 : s.realisme.facteur);
-  function planGlouton(couvertures, deja, existants, min, { max = 12, cible = Infinity, gainMin = 40, realiste = false, alternatives = 0 } = {}) {
+  function planGlouton(couvertures, deja, existants, min, { max = 12, cible = Infinity, gainMin = 40, realiste = false, alternatives = 0, altMax = null } = {}) {
     const choisis = [];
     const cumul = Uint32Array.from(deja);
     for (let etape = 0; etape < max; etape++) {
@@ -776,6 +815,7 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
       const notes = alternatives ? [] : null;
       for (const c of couvertures) {
         if (!accessible(c.s, min)) continue;
+        if (altMax != null && c.s.alt > altMax) continue;
         const fr = facteurRealisme(sommets[c.s.id] || c.s, realiste);
         if (!fr) continue;
         if (choisis.some((x) => distanceM(x.s, c.s) < 4000) || existants.some((n) => distanceM(n, c.s) < 2000)) continue;
@@ -801,13 +841,13 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
     return choisis;
   }
   // Plan pour couvrir le département : objectif en %, nombre maximal de sites, niveau d'accès exigé
-  function planDepartement({ objectifPct = 95, max = 15, acces: filtre = null, avecReseau = true, realiste = false } = {}) {
+  function planDepartement({ objectifPct = 95, max = 15, acces: filtre = null, avecReseau = true, realiste = false, altMax = null } = {}) {
     if (!dernierCalcul) return null;
     const min = niveauMin(filtre);
     const deja = avecReseau ? dernierCalcul.deja : new Uint32Array(dernierCalcul.deja.length);
     const depart = compter(deja);
     const cible = Math.ceil((Math.min(100, Math.max(10, objectifPct)) / 100) * nbZone);
-    const choisis = planGlouton(dernierCalcul.couvertures, deja, avecReseau ? dernierCalcul.existants : [], min, { max: Math.min(40, Math.max(1, max)), cible, gainMin: 8, realiste });
+    const choisis = planGlouton(dernierCalcul.couvertures, deja, avecReseau ? dernierCalcul.existants : [], min, { max: Math.min(40, Math.max(1, max)), cible, gainMin: 8, realiste, altMax });
     const finale = choisis.length ? choisis[choisis.length - 1].total : depart;
     // Image : déjà couvert par le réseau (bleu), apporté par les nouveaux sites (turquoise), non couvert (rouge pâle)
     const cumul = Uint32Array.from(deja);
@@ -821,9 +861,9 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
       const c = deja[w] & b ? [96, 165, 250, 95] : cumul[w] & b ? [62, 230, 196, 140] : [255, 92, 108, 70];
       rgba[o] = c[0]; rgba[o + 1] = c[1]; rgba[o + 2] = c[2]; rgba[o + 3] = c[3];
     }
-    const candidats = dernierCalcul.couvertures.filter((c) => accessible(c.s, min)).length;
+    const candidats = dernierCalcul.couvertures.filter((c) => accessible(c.s, min) && (altMax == null || c.s.alt <= altMax)).length;
     return {
-      objectifPct, max, filtreAcces: filtre || 'tous', avecReseau, realiste, realismeEtat: realisme.etat(), candidats, accesEtat: acces.etat(),
+      objectifPct, max, filtreAcces: filtre || 'tous', altMax: altMax ?? null, avecReseau, realiste, realismeEtat: realisme.etat(), candidats, accesEtat: acces.etat(),
       surfaceDepartementKm2: Math.round(nbZone * aireCelleKm2),
       departPct: +((depart / nbZone) * 100).toFixed(1),
       finalPct: +((finale / nbZone) * 100).toFixed(1),
@@ -853,7 +893,7 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
     }
     return false;
   }
-  async function planZone({ polygone, polygones, objectifPct = 95, max = 10, acces: filtre = null, avecReseau = true, realiste = false, hs = null } = {}) {
+  async function planZone({ polygone, polygones, objectifPct = 95, max = 10, acces: filtre = null, avecReseau = true, realiste = false, hs = null, altMax = null } = {}) {
     if (etat.mnt !== 'pret') throw new Error('relief pas encore chargé : réessayez dans une minute');
     // Une ou plusieurs zones (la réunion est étudiée comme un seul secteur)
     const brutes = Array.isArray(polygones) && polygones.length ? polygones : [polygone];
@@ -916,7 +956,7 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
     const depart = compter(deja);
     const min = niveauMin(filtre);
     const cible = Math.ceil((Math.min(100, Math.max(10, objectifPct)) / 100) * nb);
-    const choisis = planGlouton(couvertures, deja, existants, min, { max: Math.min(30, Math.max(1, max)), cible, gainMin: 4, realiste, alternatives: 3 });
+    const choisis = planGlouton(couvertures, deja, existants, min, { max: Math.min(30, Math.max(1, max)), cible, gainMin: 4, realiste, alternatives: 3, altMax });
     const finale = choisis.length ? choisis[choisis.length - 1].total : depart;
     // Image sur le rectangle de la zone : bleu déjà couvert, turquoise apporté, rouge non couvert
     const cumul = Uint32Array.from(deja);
@@ -932,8 +972,8 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
       rgba[o] = c[0]; rgba[o + 1] = c[1]; rgba[o + 2] = c[2]; rgba[o + 3] = c[3];
     }
     return {
-      zone: true, zones: polys.length, objectifPct, max, filtreAcces: filtre || 'tous', avecReseau, realiste, realismeEtat: realisme.etat(), accesEtat: acces.etat(),
-      candidats: couvertures.filter((c) => accessible(c.s, min)).length,
+      zone: true, zones: polys.length, objectifPct, max, filtreAcces: filtre || 'tous', altMax: altMax ?? null, avecReseau, realiste, realismeEtat: realisme.etat(), accesEtat: acces.etat(),
+      candidats: couvertures.filter((c) => accessible(c.s, min) && (altMax == null || c.s.alt <= altMax)).length,
       surfaceZoneKm2: Math.round(nb * aireCelleKm2), horsReliefKm2: horsRelief,
       departPct: +((depart / nb) * 100).toFixed(1), finalPct: +((finale / nb) * 100).toFixed(1), atteint: finale >= cible,
       reseau: existants.map((n) => ({ nom: n.nom, lat: n.lat, lon: n.lon })),
@@ -952,12 +992,12 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
   // ---- Plan à budget : « j'ai N relais à poser » -------------------------------------------------------------
   // Choisit les N sites qui apportent le plus de surface (sites réalistes par défaut), puis chiffre chaque étape :
   // surface et habitants gagnés (communes dont le bourg devient couvert), coût estimé (solaire ou secteur, mât si aucun support).
-  function planBudget({ n = 3, acces: filtre = null, avecReseau = true, realiste = true, communes = [], couts = {} } = {}) {
+  function planBudget({ n = 3, acces: filtre = null, avecReseau = true, realiste = true, communes = [], couts = {}, altMax = null } = {}) {
     if (!dernierCalcul) return null;
     const cout = { secteur: 120, solaire: 220, mat: 90, ...couts };
     const min = niveauMin(filtre);
     const deja = avecReseau ? dernierCalcul.deja : new Uint32Array(dernierCalcul.deja.length);
-    const choisis = planGlouton(dernierCalcul.couvertures, deja, avecReseau ? dernierCalcul.existants : [], min, { max: Math.min(15, Math.max(1, n)), gainMin: 4, realiste });
+    const choisis = planGlouton(dernierCalcul.couvertures, deja, avecReseau ? dernierCalcul.existants : [], min, { max: Math.min(15, Math.max(1, n)), gainMin: 4, realiste, altMax });
     const bit = (b, lat, lon) => { const k = celle(lat, lon); if (k < 0) return false; const z = indexZone[k]; return z >= 0 && !!(b[z >>> 5] & (1 << (z & 31))); };
     const cs = communes.filter((c) => { const k = celle(c.lat, c.lon); return k >= 0 && indexZone[k] >= 0; });
     const popTotale = cs.reduce((t, c) => t + (c.population || 0), 0);
@@ -985,7 +1025,7 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
     });
     const popFinale = avant.reduce((t, c) => t + c.population, 0);
     return {
-      n, filtreAcces: filtre || 'tous', avecReseau, realiste, couts: cout, realismeEtat: realisme.etat(),
+      n, filtreAcces: filtre || 'tous', altMax: altMax ?? null, avecReseau, realiste, couts: cout, realismeEtat: realisme.etat(),
       surfaceDepartementKm2: Math.round(nbZone * aireCelleKm2),
       departPct: +((compter(deja) / nbZone) * 100).toFixed(1),
       finalPct: sites.length ? sites[sites.length - 1].totalPct : +((compter(deja) / nbZone) * 100).toFixed(1),
@@ -1601,6 +1641,7 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
     optimiserRelais,
     evaluerEmplacements,
     etatRealisme: () => realisme.etat(),
+    altitude: alt, // lecture directe du MNT déjà en mémoire (pas de calcul de couverture) ; marche partout (IGN en France, Copernicus GLO-30 ailleurs)
     couvrirPoint,
     couvrirPoints,
     relierPoints,
@@ -1613,4 +1654,7 @@ function creerRelief(config, journal, fournisseurs, options = {}) {
   };
 }
 
-module.exports = { listeDepartements, nomDepartement, creerRelief, contourDepartement, konturStrefy, DROGI_DOJAZDOWE };
+module.exports = {
+  listeDepartements, nomDepartement, creerRelief, contourDepartement, konturStrefy, DROGI_DOJAZDOWE, estimerRam,
+  RELIEF_CELLULES_MAX, RELIEF_RAM_AVERTISSEMENT_SEUIL,
+};
