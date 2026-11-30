@@ -2300,3 +2300,7 @@ details.pli-plan:not([open]) { padding-top: 5px; padding-bottom: 5px; margin-bot
 /* Liens dans l'avertissement des sites : lisibles sur fond sombre (le bleu par défaut du navigateur ne l'est pas) */
 .avertissement-sites a { color: var(--accent); }
 body.theme-clair .avertissement-sites a { color: #0b6b5a; }
+
+/* PL: wyszukiwarka w górnym pasku – lista wyników wysuwa się pod polem, zamiast powiększać pole (które przez to uciekało w górę) */
+body.uklad-nowy .recherche-lieu { position: relative; align-self: center; }
+body.uklad-nowy .resultats-lieu { position: absolute; top: calc(100% + 4px); left: 0; right: 0; margin: 0; z-index: 1003; min-width: 320px; max-height: min(60vh, 520px); }
